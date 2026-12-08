@@ -1,5 +1,4 @@
 """Exercise project PassRole grants through the job migration entry point."""
-import copy
 import json
 
 import pytest
@@ -13,7 +12,8 @@ LOG_KEY_ARN = "arn:aws:kms:eu-north-1:111122223333:key/12345678-1234-1234-1234-1
 
 def test_dry_run_previews_exact_role_and_service_without_writes():
     session = Session()
-    plan = run(session)["passRole"]
+    result = run(session)
+    plan = result["passRole"]
     assert plan["projectRoleArn"] == "arn:aws:iam::111122223333:role/project/exec"
     assert plan["policyDocument"] == {
         "Version": "2012-10-17",
@@ -24,6 +24,10 @@ def test_dry_run_previews_exact_role_and_service_without_writes():
         }],
     }
     assert plan["needsUpdate"]
+    assert plan["policyArn"] == result["logRead"]["policyArn"]
+    assert {stmt["Action"] for stmt in plan["proposedPolicyDocument"]["Statement"]} == {
+        "iam:PassRole", "logs:GetLogEvents",
+    }
     assert session.writes == []
 
 
@@ -149,15 +153,15 @@ def test_distinct_log_scopes_share_managed_policy_capacity():
             "CloudWatchEncryptionMode": "SSE-KMS", "KmsKeyArn": LOG_KEY_ARN,
         }},
     }}
-    log_policies = {}
+    project_policies = {}
     for number in range(10):
         session.job["DefaultArguments"]["--custom-logGroup-prefix"] = f"/team/{'a' * 100}/{number}"
-        run(session, apply=True, log_policies=log_policies)
+        run(session, apply=True, project_policies=project_policies)
 
-    assert len(session.policies) == 1  # PassRole, reused by every job.
     documents = [session.managed[arn]["document"] for arn in session.attached]
     assert len(documents) == 2
     statements = [stmt for doc in documents for stmt in doc["Statement"]]
+    assert [stmt["Resource"] for stmt in statements if stmt["Action"] == "iam:PassRole"] == [[JOB["Role"]]]
     groups = [arn for stmt in statements if stmt["Action"] == "kms:Decrypt"
               for arn in stmt["Condition"]["ArnEquals"]["kms:EncryptionContext:aws:logs:arn"]]
     assert len(groups) == len(set(groups)) == 20
@@ -226,11 +230,7 @@ def test_log_group_arguments_cannot_widen_iam_access(prefix):
 
 
 def test_already_migrated_job_reuses_log_policy_after_attach_fails(monkeypatch):
-    session = Session()
-    plan = run(session)
-    pass_role = plan["passRole"]
-    session.policies["exec", pass_role["policyName"]] = pass_role["policyDocument"]
-    session.tags["AmazonDataZoneProject"] = "p1"
+    session = Session(tags={"AmazonDataZoneProject": "p1"})
     with monkeypatch.context() as patch:
         def deny_attachment(**_):
             raise ClientError({"Error": {"Code": "AccessDenied"}}, "AttachRolePolicy")
@@ -239,11 +239,11 @@ def test_already_migrated_job_reuses_log_policy_after_attach_fails(monkeypatch):
             run(session, apply=True)
     repaired = run(session, apply=True)
     assert repaired["skipped"] and repaired["applied"]
-    assert not repaired["passRole"]["needsUpdate"]
     log_read = repaired["logRead"]
+    assert repaired["passRole"]["policyArn"] == log_read["policyArn"]
     assert session.writes == [("managed", {"PolicyArn": log_read["policyArn"]}),
                               ("attach", {"PolicyArn": log_read["policyArn"]})]
-    assert session.managed[log_read["policyArn"]]["document"] == log_read["policyDocument"]
+    assert session.managed[log_read["policyArn"]]["document"] == log_read["proposedPolicyDocument"]
     session.writes.clear()
     assert not run(session, apply=True)["applied"]
     assert session.writes == []
@@ -258,13 +258,51 @@ def test_full_attachment_quota_stops_before_migration_writes():
     assert session.writes == []
 
 
+def test_large_encrypted_log_grant_and_passrole_fit_in_separate_policies():
+    session = Session()
+    session.region_name = "ap-southeast-2"
+    security = "s" * 255
+    role_name = "r" * 64
+    stream_suffix = f"/{security}-role/{role_name}/output"
+    session.job.update(
+        Role=f"arn:aws:iam::111122223333:role/{'p' * 510}/{role_name}",
+        GlueVersion="auto", AutoUpgradeMetadata={"SourceVersion": "4.0", "TargetVersion": "6.0"},
+        SecurityConfiguration=security,
+        DefaultArguments={
+            "--custom-logGroup-prefix": "g" * (512 - len(stream_suffix)),
+            "--enable-continuous-cloudwatch-log": "true",
+            "--continuous-log-logGroup": "c" * (511 - len(security)),
+        },
+    )
+    session.get_security_configuration = lambda **_: {"SecurityConfiguration": {
+        "EncryptionConfiguration": {"CloudWatchEncryption": {
+            "CloudWatchEncryptionMode": "SSE-KMS",
+            "KmsKeyArn": LOG_KEY_ARN.replace("eu-north-1", session.region_name),
+        }},
+    }}
+    session.get_account_summary = lambda: {"SummaryMap": {"AttachedPoliciesPerRoleQuota": 1}}
+    with pytest.raises(ValueError, match="No managed policy attachment slots"):
+        run(session, apply=True)
+    assert session.writes == []
+    del session.get_account_summary
+
+    result = run(session, apply=True)
+
+    assert session.attached == {result["passRole"]["policyArn"], result["logRead"]["policyArn"]}
+    assert len(session.attached) == 2
+    for grant in (result["passRole"], result["logRead"]):
+        document = session.managed[grant["policyArn"]]["document"]
+        assert document == grant["proposedPolicyDocument"]
+        assert len(json.dumps(document, separators=(",", ":"))) <= 6144
+    assert len(result["logRead"]["policyDocument"]["Statement"][0]["Resource"]) == 5
+
+
 def test_apply_preserves_other_policies_and_retries_without_policy_writes():
     session = Session()
     unrelated = {"Version": "2012-10-17", "Statement": []}
     session.policies["exec", "existing"] = unrelated
-    first = run(session, apply=True)
-    assert session.policies["exec", "existing"] == unrelated
-    assert session.policies["exec", first["passRole"]["policyName"]] == first["passRole"]["policyDocument"]
+    run(session, apply=True)
+    assert session.policies == {("exec", "existing"): unrelated}
     session.writes.clear()
     retry = run(session, apply=True)
     assert not retry["passRole"]["needsUpdate"]
@@ -272,15 +310,45 @@ def test_apply_preserves_other_policies_and_retries_without_policy_writes():
     assert session.writes == []
 
 
-def test_migrating_another_role_keeps_first_grant():
+def test_migrating_another_role_adds_it_to_the_policy_with_log_access():
     session = Session()
-    run(session, apply=True)
-    first = copy.deepcopy(session.policies)
+    first = run(session, apply=True)
     session.job["Role"] = "arn:aws:iam::111122223333:role/another"
-    run(session, apply=True)
-    assert len(session.policies) == 2
-    assert len(session.attached) == 1
-    assert first.items() <= session.policies.items()
+    second = run(session, apply=True)
+    assert session.policies == {}
+    arn = first["logRead"]["policyArn"]
+    assert session.attached == {arn}
+    assert second["passRole"]["policyArn"] == arn
+    assert second["passRole"]["needsUpdate"] and not second["logRead"]["needsUpdate"]
+    statements = {stmt["Action"]: stmt for stmt in session.managed[arn]["document"]["Statement"]}
+    assert statements["iam:PassRole"] == {
+        "Effect": "Allow", "Action": "iam:PassRole",
+        "Resource": ["arn:aws:iam::111122223333:role/another", JOB["Role"]],
+        "Condition": {"StringEquals": {"iam:PassedToService": "glue.amazonaws.com"}},
+    }
+    assert statements["logs:GetLogEvents"] == first["logRead"]["policyDocument"]["Statement"][0]
+
+
+def test_existing_log_policy_gets_passrole_in_place():
+    session = Session(tags={"AmazonDataZoneProject": "p1"})
+    preview = run(session)
+    arn = session.create_policy(
+        PolicyName="SMUSGlueJobLogRead-AROAEXAMPLE-original", Path="/SMUSGlueMigration/AROAEXAMPLE/",
+        Description="Glue migration log grants for IAM role AROAEXAMPLE",
+        PolicyDocument=json.dumps(preview["logRead"]["policyDocument"]),
+    )["Policy"]["Arn"]
+    session.attach_role_policy(RoleName="exec", PolicyArn=arn)
+    session.policies["exec", "SMUSGlueJobPassRole-legacy"] = preview["passRole"]["policyDocument"]
+    session.writes.clear()
+
+    result = run(session, apply=True)
+
+    assert result["skipped"] and result["applied"]
+    assert result["passRole"]["policyArn"] == arn
+    assert not result["logRead"]["needsUpdate"]
+    assert session.writes == [("version", {"PolicyArn": arn})]
+    assert len(session.managed[arn]["document"]["Statement"]) == 2
+    assert session.policies["exec", "SMUSGlueJobPassRole-legacy"] == preview["passRole"]["policyDocument"]
 
 
 def test_bare_job_role_is_resolved_with_its_iam_path():
@@ -317,16 +385,15 @@ def test_missing_project_role_fails_before_any_write():
 
 def test_conflicting_policy_is_not_overwritten():
     session = Session()
-    policy_name = run(session)["passRole"]["policyName"]
-    conflicting = {"Version": "2012-10-17", "Statement": []}
-    session.policies["exec", policy_name] = conflicting
-    with pytest.raises(ValueError, match="policy"):
+    arn = run(session, apply=True)["passRole"]["policyArn"]
+    session.managed[arn]["description"] = "Another owner"
+    session.writes.clear()
+    with pytest.raises(ValueError, match="Conflicting IAM policy ownership"):
         run(session, apply=True)
-    assert session.policies["exec", policy_name] == conflicting
     assert session.writes == []
 
 
-@pytest.mark.parametrize("operation", ["get_role_policy", "put_role_policy"])
+@pytest.mark.parametrize("operation", ["get_policy", "create_policy"])
 def test_iam_denial_prevents_job_changes(operation):
     session = Session()
 
@@ -351,4 +418,4 @@ def test_cli_previews_repairs_and_then_skips_existing_job(monkeypatch, capsys):
         banner, body = capsys.readouterr().out.split("\n", 1)
         assert heading in banner
         assert json.loads(body)["applied"] == changed
-    assert [op for op, _ in session.writes] == ["policy", "managed", "attach"]
+    assert [op for op, _ in session.writes] == ["managed", "attach"]

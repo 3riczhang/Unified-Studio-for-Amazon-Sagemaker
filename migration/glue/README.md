@@ -66,26 +66,27 @@ the old source-control link and normalizes known Glue boolean enable flags for
 the Studio editor.
 
 The project execution role and bucket are resolved through the project's default
-IAM connection. Dry runs include the proposed grant under `passRole` without
-writing IAM policies. On apply, each distinct job role gets a dedicated inline
-policy named `SMUSGlueJobPassRole-<hash>` on the project role. Existing matching
-policies are reused; conflicting policies fail without being overwritten.
-The dry run also shows `logRead`, a `logs:GetLogEvents` grant scoped to
-the job's configured CloudWatch log groups in the Glue Region and account.
-When a write is planned, `proposedPolicyDocument` shows the full managed policy.
+IAM connection. Dry runs show the exact job role grant under `passRole` and
+`logs:GetLogEvents` under `logRead`, scoped to the job's configured CloudWatch log
+groups in the Glue Region and account. When a write is planned,
+`proposedPolicyDocument` shows the full managed policy.
 The grant honors the job's custom log settings. A Glue security
 configuration with CloudWatch encryption adds `kms:Decrypt` on its configured
 key, restricted to CloudWatch Logs in the job's Region and the planned log groups.
 The key policy must permit this use. The tool leaves key policies unchanged.
-Log grants are packed into customer-managed policies under
-`/SMUSGlueMigration/<PROJECT_ROLE_ID>/` and attached only to the project role.
-The tool reuses matching grants and checks attachment capacity before changing
-the job. Run migrations for a project sequentially. Rollback retains shared
-grants, including grants for previous job configurations. Everyone who uses
-the project role can read all streams in those groups, including other jobs'
-streams when the groups are shared. Run-specific overrides, keys associated
-outside the Glue security configuration, and historical logging settings outside
-the job's current configuration are not covered.
+PassRole, log reads, and any KMS grant are packed as separate statements into
+customer-managed policies attached only to the project role. The tool reuses
+matching grants and updates existing policies under
+`/SMUSGlueMigration/<PROJECT_ROLE_ID>/`. If none has space for the new grants,
+it checks attachment capacity and creates an `SMUSGlueJobAccess-<PROJECT_ROLE_ID>-<hash>`
+policy. If a single job's combined grants exceed the 6,144-character limit, the
+tool packs PassRole separately. Earlier inline grants are retained. Run migrations
+for a project sequentially. Rollback retains shared grants, including grants for
+previous job configurations. Everyone who uses the project role can read all
+streams in those groups, including other jobs' streams when the groups are
+shared. Run-specific overrides, keys associated outside the Glue security
+configuration, and historical settings outside the job's current configuration
+are not covered.
 Use `--bucket BUCKET_NAME` to override the bucket, or `--domain-region REGION` when the
 domain is in a different Region from the Glue resources. `--region` defaults to
 `us-east-2`; set it explicitly for your resources.
@@ -286,7 +287,7 @@ Only include permissions for the commands you need.
     },
     {
       "Effect": "Allow",
-      "Action": ["iam:GetRole", "iam:GetRolePolicy", "iam:PutRolePolicy", "iam:ListAttachedRolePolicies"],
+      "Action": ["iam:GetRole", "iam:ListAttachedRolePolicies"],
       "Resource": "arn:aws:iam::<ACCOUNT_ID>:role/<PROJECT_ROLE_NAME>"
     },
     {
@@ -347,13 +348,11 @@ to determine whether CloudWatch log groups include the security suffix.
 Rollback needs S3 read access to the snapshot plus Glue update/tag permissions.
 Tag policies must allow restoration of the prior tag values.
 
-The caller needs `iam:GetRolePolicy` to check the project's grants,
-`iam:PutRolePolicy` to create them on apply, and `iam:GetRole` when Glue supplies a
-bare job role name. Include role paths in `<JOB_ROLE_NAME>` and
-`<PROJECT_ROLE_NAME>` where applicable. Scope policy-write access to the intended
-project roles: `iam:PutRolePolicy` permits changing those roles' inline policies.
-Log reads also require the managed-policy permissions above. Use the project
-role's IAM `RoleId` for `<PROJECT_ROLE_ID>`. Dry runs need only the IAM reads.
+The caller needs the managed-policy permissions above to grant PassRole and log
+access. Use the project role's IAM `RoleId` for `<PROJECT_ROLE_ID>`. Include role
+paths in `<JOB_ROLE_NAME>` and `<PROJECT_ROLE_NAME>` where applicable. The caller
+uses `iam:GetRole` to resolve a job role when Glue supplies a bare role name.
+Dry runs need only the IAM reads.
 Connection cloning and rollback do not need these IAM policy permissions.
 Grants remain subject to permissions boundaries and organization policies.
 

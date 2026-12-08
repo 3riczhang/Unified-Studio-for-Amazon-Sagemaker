@@ -35,9 +35,6 @@ def test_cli_contacts_domain_region_while_resources_stay_in_us_east_1(
         elif operation.name == "GetConnection" and urlparse(request_dict["url"]).netloc.startswith("datazone."):
             payload = {"connectionId": "iam1", "environmentId": "environment",
                        "environmentUserRole": "arn:aws:iam::123456789012:role/project"}
-        elif operation.name == "GetRolePolicy":
-            return type("Response", (), {"status_code": 404})(), {
-                "Error": {"Code": "NoSuchEntity", "Message": "No grant yet"}}
         elif operation.name == "GetRole":
             payload = {"Role": {"Arn": "arn:aws:iam::123456789012:role/project", "RoleId": "AROAEXAMPLE"}}
         elif operation.name == "ListAttachedRolePolicies":
@@ -79,7 +76,7 @@ def test_cli_contacts_domain_region_while_resources_stay_in_us_east_1(
             *[(op, "datazone.us-east-2.api.aws", "us-east-2")
               for op in ["ListConnections", "GetConnection"]],
             *[(op, "iam.amazonaws.com", "aws-global") for op in
-              ("GetRolePolicy", "GetRole", "ListAttachedRolePolicies", "GetAccountSummary")],
+              ("GetRole", "ListAttachedRolePolicies", "GetAccountSummary")],
             *[(op, "datazone.us-east-2.api.aws", "us-east-2") for op in domain_operations],
         ]
     else:

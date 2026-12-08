@@ -5,7 +5,7 @@ import time
 import boto3
 from botocore.exceptions import ClientError
 
-from migration.glue.managed_logs import policy_path
+from migration.glue.managed_policies import policy_path
 
 
 def execution_policy_arn(partition):

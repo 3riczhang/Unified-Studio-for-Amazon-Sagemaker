@@ -41,15 +41,6 @@ class Session:
     def list_connections(self, **_kw):
         return {"items": [{"name": "project.iam", "connectionId": "iam1"}]}
 
-    def get_role_policy(self, RoleName, PolicyName):
-        if (RoleName, PolicyName) not in self.policies:
-            raise ClientError({"Error": {"Code": "NoSuchEntity"}}, "GetRolePolicy")
-        return {"PolicyDocument": self.policies[RoleName, PolicyName]}
-
-    def put_role_policy(self, RoleName, PolicyName, PolicyDocument):
-        self.writes.append(("policy", {"RoleName": RoleName, "PolicyName": PolicyName}))
-        self.policies[RoleName, PolicyName] = json.loads(PolicyDocument)
-
     def get_role(self, RoleName):
         assert RoleName == "exec"
         partition = self.get_partition_for_region(self.region_name)
@@ -173,8 +164,8 @@ def test_migration_preserves_dependencies_and_tags_original_names_last():
     session = Session()
     result = run(session, apply=True)
     assert result["applied"]
-    assert [op for op, _ in session.writes] == ["put", "policy", "managed", "attach", "copy", "update", "tag"]
-    update = session.writes[5][1]["JobUpdate"]
+    assert [op for op, _ in session.writes] == ["put", "managed", "attach", "copy", "update", "tag"]
+    update = session.writes[4][1]["JobUpdate"]
     for field in ("Connections", "Role", "NonOverridableArguments"):
         assert update[field] == JOB[field]
     assert update["DefaultArguments"]["--CONNECTION_NAME"] == "legacy-db"
@@ -213,7 +204,7 @@ def test_project_owned_job_only_repairs_iam_grants(apply, tags):
     assert result["alreadyMigrated"]
     assert result["skipped"]
     assert result["applied"] == apply
-    assert [op for op, _ in session.writes] == (["policy", "managed", "attach"] if apply else [])
+    assert [op for op, _ in session.writes] == (["managed", "attach"] if apply else [])
 
 
 def test_project_owned_job_skips_without_resolving_bucket():
@@ -221,7 +212,7 @@ def test_project_owned_job_skips_without_resolving_bucket():
     result = migrate.migrate_job(
         session, job_name="job", domain_id="dzd-1", project_id="p1", apply=True)
     assert result["skipped"]
-    assert [op for op, _ in session.writes] == ["policy", "managed", "attach"]
+    assert [op for op, _ in session.writes] == ["managed", "attach"]
 
 
 def test_migration_rejects_force_option():
@@ -308,7 +299,7 @@ def test_exact_tag_capacity_counts_overwrites_and_excludes_system_tags(
     session = Session(tags=tags)
     result = run(session, apply=True)
     assert result["applied"]
-    assert [op for op, _ in session.writes] == ["put", "policy", "managed", "attach", "copy", "update", "tag"]
+    assert [op for op, _ in session.writes] == ["put", "managed", "attach", "copy", "update", "tag"]
     added = session.writes[-1][1]["TagsToAdd"]
     assert added["AmazonDataZoneProject"] == "p1"
     assert added["AmazonDataZoneMigratedJob"] == "true"

@@ -1,12 +1,16 @@
-"""Pack exact Glue log grants into role-owned IAM managed policies."""
+"""Pack exact Glue migration grants into role-owned IAM managed policies."""
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
 import time
+from dataclasses import dataclass
 
 from botocore.exceptions import ClientError
+
+
+_POLICY_SIZE_LIMIT = 6144
 
 
 def policy_path(role_id: str) -> str:
@@ -16,7 +20,10 @@ def policy_path(role_id: str) -> str:
 def _resources(statement: dict) -> list[str]:
     if statement["Action"] == "kms:Decrypt":
         return statement["Condition"]["ArnEquals"]["kms:EncryptionContext:aws:logs:arn"]
-    return statement["Resource"]
+    resource = statement["Resource"]
+    if isinstance(resource, str):
+        resource = statement["Resource"] = [resource]
+    return resource
 
 
 def _groups(statements: list[dict]) -> dict[str, set[str]]:
@@ -39,6 +46,13 @@ def _document(groups: dict[str, set[str]]) -> str:
     return json.dumps({"Version": "2012-10-17", "Statement": statements}, separators=(",", ":"))
 
 
+@dataclass(frozen=True)
+class Update:
+    arn: str
+    document: str
+    actions: set[str]
+
+
 class Policies:
     def __init__(self, iam, role_arn: str):
         self.iam = iam
@@ -49,7 +63,7 @@ class Policies:
         self.role_id = role["RoleId"]
         self.path = policy_path(self.role_id)
         self.prefix = role_arn.split(":role/", 1)[0] + ":policy" + self.path
-        self.description = f"Glue migration log grants for IAM role {self.role_id}"
+        self.description = f"Glue migration grants for IAM role {self.role_id}"
         self.attached = {item["PolicyArn"]
                          for page in iam.get_paginator("list_attached_role_policies").paginate(
                              RoleName=self.role_name)
@@ -64,7 +78,8 @@ class Policies:
 
     def _read(self, arn: str, attachment_count: int) -> tuple[str, dict]:
         policy = self.iam.get_policy(PolicyArn=arn)["Policy"]
-        if (policy.get("Description") != self.description
+        if (policy.get("Description") not in (
+                self.description, f"Glue migration log grants for IAM role {self.role_id}")
                 or policy["AttachmentCount"] != attachment_count
                 or policy.get("PermissionsBoundaryUsageCount", 0)):
             raise ValueError(f"Conflicting IAM policy ownership for {arn}")
@@ -86,33 +101,50 @@ class Policies:
                 return versions
         raise ValueError(f"Could not verify the default version of {arn}; retry the migration")
 
-    def plan(self, statements: list[dict]) -> tuple[str, str] | None:
+    def plan(self, statements: list[dict]) -> list[Update]:
         pending = _groups(statements)
         for groups in self.shards.values():
             for key, resources in pending.items():
                 resources.difference_update(groups.get(key, ()))
-        if not any(pending.values()):
-            return None
+        pending = {key: resources for key, resources in pending.items() if resources}
+        if not pending:
+            return []
+
+        batches = [pending]
+        if len(_document(pending)) > _POLICY_SIZE_LIMIT:
+            # Preserve support for log grants that fit on their own.
+            roles = {key: resources for key, resources in pending.items()
+                     if json.loads(key)["Action"] == "iam:PassRole"}
+            batches = [{key: resources for key, resources in pending.items() if key not in roles}, roles]
+        updates = [self._plan(batch) for batch in batches if batch]
+        new_policies = sum(update.arn not in self.attached for update in updates)
+        if new_policies:
+            quota = self.iam.get_account_summary()["SummaryMap"]["AttachedPoliciesPerRoleQuota"]
+            if len(self.attached) + new_policies > quota:
+                raise ValueError(f"No managed policy attachment slots remain on {self.role_name} "
+                                 f"({len(self.attached)}/{quota} used, {new_policies} needed)")
+        return updates
+
+    def _plan(self, pending: dict[str, set[str]]) -> Update:
+        actions = {json.loads(key)["Action"] for key in pending}
         for arn, groups in self.shards.items():
             merged = {**groups, **{key: groups.get(key, set()) | values
                                    for key, values in pending.items()}}
             document = _document(merged)
-            if len(document) <= 6144:
-                return arn, document
+            if len(document) <= _POLICY_SIZE_LIMIT:
+                return Update(arn, document, actions)
         document = _document(pending)
-        if len(document) > 6144:
-            raise ValueError(f"Log-read grant exceeds the managed policy size limit for {self.role_name}")
-        quota = self.iam.get_account_summary()["SummaryMap"]["AttachedPoliciesPerRoleQuota"]
-        if len(self.attached) >= quota:
-            raise ValueError(f"No managed policy attachment slots remain on {self.role_name} "
-                             f"({len(self.attached)}/{quota})")
+        if len(document) > _POLICY_SIZE_LIMIT:
+            raise ValueError(f"Glue migration grants exceed the managed policy size limit for {self.role_name}")
         digest = hashlib.sha256(document.encode()).hexdigest()[:20]
-        return f"{self.prefix}SMUSGlueJobLogRead-{self.role_id}-{digest}", document
+        return Update(f"{self.prefix}SMUSGlueJobAccess-{self.role_id}-{digest}", document, actions)
 
-    def apply(self, update: tuple[str, str] | None) -> None:
-        if update is None:
-            return
-        arn, document = update
+    def apply(self, updates: list[Update]) -> None:
+        for update in updates:
+            self._apply(update)
+
+    def _apply(self, update: Update) -> None:
+        arn, document = update.arn, update.document
         if arn in self.shards:
             versions = self._versions(arn)
             if len(versions) >= 5:

@@ -4,13 +4,13 @@ from __future__ import annotations
 import json
 import uuid
 
-from . import datazone_resolve, jobmove, log_access, managed_logs, passrole, snapshot
+from . import datazone_resolve, jobmove, log_access, managed_policies, passrole, snapshot
 
 
 def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
                 bucket: str | None = None, region: str = "us-east-2",
                 domain_region: str | None = None,
-                apply: bool = False, log_policies: dict[str, managed_logs.Policies] | None = None) -> dict:
+                apply: bool = False, project_policies: dict[str, managed_policies.Policies] | None = None) -> dict:
     """Migrate a single Glue script job into the SMUS project layout.
 
     bucket is OPTIONAL: when omitted it is resolved from DataZone (the project's
@@ -51,20 +51,27 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
     result["passRole"] = grant
     statements = log_access.statements(session, glue, job, job_arn, grant)
     project_role = grant["projectRoleArn"]
-    if log_policies is None:
-        log_policies = {}
-    if project_role not in log_policies:
-        log_policies[project_role] = managed_logs.Policies(iam, project_role)
-    policies = log_policies[project_role]
-    update = policies.plan(statements)
+    if project_policies is None:
+        project_policies = {}
+    if project_role not in project_policies:
+        project_policies[project_role] = managed_policies.Policies(iam, project_role)
+    policies = project_policies[project_role]
+    updates = policies.plan(statements + grant["policyDocument"]["Statement"])
     result["logRead"] = {
         "projectRoleArn": project_role,
         "policyDocument": {"Version": "2012-10-17", "Statement": statements},
-        "needsUpdate": update is not None,
     }
-    if update is not None:
-        result["logRead"]["policyArn"] = update[0]
-        result["logRead"]["proposedPolicyDocument"] = json.loads(update[1])
+    for preview, actions in (
+        (grant, {"iam:PassRole"}),
+        (result["logRead"], {"logs:GetLogEvents", "kms:Decrypt"}),
+    ):
+        update = next((update for update in updates if update.actions & actions), None)
+        preview["needsUpdate"] = update is not None
+        if update is not None:
+            preview["policyArn"] = update.arn
+            preview["proposedPolicyDocument"] = json.loads(update.document)
+    if grant["needsUpdate"]:
+        grant["policyName"] = grant["policyArn"].rsplit("/", 1)[-1]
 
     if already:
         result["skipped"] = True
@@ -72,9 +79,8 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
             "Job already belongs to this project (matching AmazonDataZoneProject tag)."
         )
         if apply:
-            passrole.apply(iam, grant)
-            policies.apply(update)
-            result["applied"] = grant["needsUpdate"] or update is not None
+            policies.apply(updates)
+            result["applied"] = bool(updates)
         return result
 
     s3 = session.client("s3")
@@ -107,8 +113,7 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
     )
 
     # Grant before updating the job; a denied IAM write leaves the job untouched.
-    passrole.apply(iam, grant)
-    policies.apply(update)
+    policies.apply(updates)
 
     # 2. Copy script (copy, NOT move -- original stays for rollback).
     result["destKey"] = jobmove.copy_script(

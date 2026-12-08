@@ -76,9 +76,8 @@ permissions and conditional secret access as described in
 [the tool README](../../../migration/glue/README.md#iam-permissions).
 The live secret-sharing tests also require Studio project-role permissions.
 Keep these test permissions scoped to the dedicated fixture account.
-Job migration also writes the fixture project's PassRole policy using the
-runner's `iam:GetRolePolicy`/`iam:PutRolePolicy` permissions. That shared grant is
-retained across test runs, as it is during production rollback.
+Job migration writes the fixture project's managed policy for PassRole and log
+access. These shared grants are retained across test runs and during rollback.
 
 Repository files do not apply IAM policies or change branch protection. Apply
 trust changes through an authorized account administrator.
@@ -142,7 +141,7 @@ the migration runner's DataZone profile, and obtain default IAM connection crede
 create, pass, inspect, and delete access only for those project roles,
 including attaching and detaching `SageMakerStudioUserIAMDefaultExecutionPolicy`
 and managing inline policies. Allow the runner to read the Glue security
-configuration and apply both inline PassRole and managed log grants as documented
+configuration and apply the managed PassRole and log grants as documented
 in the tool README, and migrate to the disposable project buckets. Allow setup to
 list, detach, and delete the disposable log policies and their nondefault versions
 under `/SMUSGlueMigration/<PROJECT_ROLE_ID>/`, remove test object versions and
